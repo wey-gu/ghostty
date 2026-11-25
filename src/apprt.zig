@@ -57,5 +57,6 @@ test {
     _ = runtime;
     _ = embedded;
     _ = action;
+    _ = @import("apprt/program_status.zig");
     _ = structs;
 }

@@ -830,6 +830,9 @@ pub const Application = extern struct {
             .check_for_updates,
             .undo,
             .redo,
+            .program_status,
+            .shell_prompt,
+            .full_reset,
             => {
                 log.warn("unimplemented action={}", .{action});
                 return false;
