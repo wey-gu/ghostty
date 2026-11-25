@@ -14,6 +14,8 @@ const terminal = @import("../terminal/main.zig");
 const terminfo = @import("../terminfo/main.zig");
 const posix = std.posix;
 
+const program_status = @import("../apprt/program_status.zig");
+
 const log = std.log.scoped(.io_handler);
 
 /// This is used as the handler for the terminal.Stream type. This is
@@ -58,6 +60,13 @@ pub const StreamHandler = struct {
     /// Whether DECRQCRA may report the checksum of an area of the screen,
     /// and XTCHECKSUM may change how it's calculated.
     xt_checksum_report: bool,
+
+    /// When true, accepted OSC 7501 reports are copied and delivered, and
+    /// the support query is answered. Embedders set this before the IO
+    /// thread starts. Leave it false to discard reports and to not
+    /// advertise support.
+    program_status: bool = false,
+    program_status_ingress: ?program_status.Ingress = null,
 
     //---------------------------------------------------------------
     // Internal state
@@ -382,13 +391,13 @@ pub const StreamHandler = struct {
             .apc_put => self.apc.feed(self.alloc, value),
             .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
             .kitty_clipboard => try self.kittyClipboard(value),
+            .program_status => try self.programStatus(value),
 
             // Unimplemented
             .title_push,
             .title_pop,
             .kitty_dnd,
             .osc_unknown,
-            .program_status,
             => {},
         }
     }
@@ -950,6 +959,14 @@ pub const StreamHandler = struct {
 
         // Clear the progress bar
         self.progressReport(.{ .state = .remove });
+
+        // The embedder drops program-status records on RIS. A clear
+        // report would keep OSC 9;4 suppressed; this action does not.
+        if (self.program_status) {
+            if (self.program_status_ingress) |ingress| {
+                ingress.emit(.reset, null);
+            } else self.surfaceMessageWriter(.{ .full_reset = self.surface_mailbox.surface.id });
+        }
     }
 
     /// Record a Kitty clipboard protocol session grant so future
@@ -1501,13 +1518,19 @@ pub const StreamHandler = struct {
                 self.surfaceMessageWriter(.{ .stop_command = code });
             },
 
+            .fresh_line_new_prompt,
+            .new_command,
+            .prompt_start,
+            => if (self.program_status) {
+                if (self.program_status_ingress) |ingress| {
+                    ingress.emit(.prompt, null);
+                } else self.surfaceMessageWriter(.{ .shell_prompt = self.surface_mailbox.surface.id });
+            },
+
             // Handled by Terminal, no special handling by us
             .end_prompt_start_input,
             .end_prompt_start_input_terminate_eol,
             .fresh_line,
-            .fresh_line_new_prompt,
-            .new_command,
-            .prompt_start,
             => {},
         }
 
@@ -1954,6 +1977,32 @@ pub const StreamHandler = struct {
     /// Display a GUI progress report.
     fn progressReport(self: *StreamHandler, report: terminal.osc.Command.ProgressReport) void {
         self.surfaceMessageWriter(.{ .progress_report = report });
+    }
+
+    /// Deliver an OSC 7501 report, or answer the support query.
+    ///
+    /// Reports are ignored and the query is not answered unless the
+    /// embedder opted in. The copied report outlives the parser buffer;
+    /// the surface frees it after the action callback returns.
+    fn programStatus(
+        self: *StreamHandler,
+        cmd: terminal.osc.Command.ProgramStatus,
+    ) !void {
+        if (!self.program_status) return;
+        switch (cmd) {
+            .query => |terminator| {
+                const reply = program_status.queryReply(terminator);
+                self.messageWriter(try termio.Message.writeReq(self.alloc, reply));
+            },
+            .report => |report| {
+                if (self.program_status_ingress) |ingress| {
+                    ingress.emitReport(report);
+                    return;
+                }
+                const owned = try program_status.Owned.create(self.alloc, report, self.surface_mailbox.surface.id);
+                self.surfaceMessageWriter(.{ .program_status = owned });
+            },
+        }
     }
 };
 
