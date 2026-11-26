@@ -1256,6 +1256,24 @@ GHOSTTY_API ghostty_string_s ghostty_config_open_path(void);
 GHOSTTY_API ghostty_app_t GHOSTTY_NULLABLE ghostty_app_new(const ghostty_runtime_config_s*,
                                              ghostty_config_t);
 GHOSTTY_API void ghostty_app_free(ghostty_app_t);
+typedef enum {
+  GHOSTTY_EMBEDDED_OSC_TERMINATOR_ST = 0,
+  GHOSTTY_EMBEDDED_OSC_TERMINATOR_BEL = 1,
+} ghostty_embedded_osc_terminator_e;
+
+// Optional IO-thread ingress for unknown OSCs. The byte span includes the
+// OSC number and semicolon, excluding the introducer and terminator.
+// A truncated result carries only the prefix. Copy any data before returning;
+// callbacks must be bounded and must not call Ghostty or UI APIs.
+typedef void (*ghostty_runtime_unknown_osc_cb)(
+    void* GHOSTTY_NULLABLE, void* GHOSTTY_NULLABLE,
+    const uint8_t*, size_t, ghostty_embedded_osc_terminator_e, bool);
+
+// Call on the app thread. Only new surfaces use these settings. A null
+// callback or a zero limit disables delivery. surface_free joins callbacks.
+GHOSTTY_API void ghostty_app_set_unknown_osc_callback(
+    ghostty_app_t, size_t, ghostty_runtime_unknown_osc_cb GHOSTTY_NULLABLE);
+
 GHOSTTY_API void ghostty_app_tick(ghostty_app_t);
 GHOSTTY_API void* GHOSTTY_NULLABLE ghostty_app_userdata(ghostty_app_t);
 GHOSTTY_API void ghostty_app_set_focus(ghostty_app_t, bool);
