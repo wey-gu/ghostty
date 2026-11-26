@@ -1047,7 +1047,7 @@ pub fn Stream(comptime H: type) type {
                 // common escape sequence prefix, so handle the '[' and
                 // the byte that follows it here rather than paying a
                 // nextNonUtf8 call for each.
-                if (self.parser.state == .escape and input[offset] == '[') {
+                if (self.parser.state == .escape and self.parser.pending_unknown_osc == null and input[offset] == '[') {
                     self.parser.state = .csi_entry;
                     offset += 1;
                     continue;
@@ -1136,9 +1136,7 @@ pub fn Stream(comptime H: type) type {
                             // ST ("ESC \"); the "\" that should follow is
                             // dispatched as a normal escape sequence.
                             std.ascii.control_code.esc => {
-                                if (self.parser.osc_parser.end(
-                                    std.ascii.control_code.esc,
-                                )) |cmd| self.oscDispatch(cmd.*);
+                                if (self.parser.oscEnd(std.ascii.control_code.esc)) |cmd| self.oscDispatch(cmd);
                                 self.parser.clear();
                                 self.parser.state = .escape;
                                 if (comptime until) {
@@ -1152,9 +1150,7 @@ pub fn Stream(comptime H: type) type {
                             },
                             // BEL terminates the string directly.
                             std.ascii.control_code.bel => {
-                                if (self.parser.osc_parser.end(
-                                    std.ascii.control_code.bel,
-                                )) |cmd| self.oscDispatch(cmd.*);
+                                if (self.parser.oscEnd(std.ascii.control_code.bel)) |cmd| self.oscDispatch(cmd);
                                 self.parser.state = .ground;
                                 if (comptime until) {
                                     u.stringEnd(.osc, input[offset]);
@@ -1470,7 +1466,7 @@ pub fn Stream(comptime H: type) type {
             assert(self.parser.state != .ground);
 
             // Fast path for CSI entry.
-            if (self.parser.state == .escape and c == '[') {
+            if (self.parser.state == .escape and self.parser.pending_unknown_osc == null and c == '[') {
                 self.parser.state = .csi_entry;
                 return;
             }

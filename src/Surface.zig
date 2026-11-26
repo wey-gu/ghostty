@@ -729,6 +729,14 @@ pub fn init(
     // Only the embedded runtime has the opt-in; the Ghostty app leaves
     // it false so programs are not told that reports are handled.
     if (comptime build_config.artifact == .lib) {
+        if (rt_app.unknown_osc_callback) |callback| {
+            self.io.terminal_stream.parser.osc_parser.unknown_max_bytes = rt_app.unknown_osc_max_bytes;
+            self.io.terminal_stream.handler.unknown_osc_ingress = .{
+                .callback = callback,
+                .app_userdata = rt_app.opts.userdata,
+                .surface_userdata = rt_surface.userdata,
+            };
+        }
         self.io.terminal_stream.handler.program_status = rt_app.opts.program_status;
         if (rt_app.opts.program_status_callback) |callback| {
             self.io.terminal_stream.handler.program_status_ingress = .{
