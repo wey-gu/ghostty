@@ -6262,7 +6262,9 @@ test "set unknown_sequence callback" {
 
     // Unknown OSCs share the callback and the byte limit.
     const osc_st = "\x1B]7400;x\x1B\\";
-    vt_write(t, osc_st, osc_st.len);
+    vt_write(t, osc_st, osc_st.len - 1);
+    try testing.expectEqual(@as(usize, 2), S.count);
+    vt_write(t, osc_st[osc_st.len - 1 ..].ptr, 1);
     try testing.expectEqual(@as(usize, 3), S.count);
     try testing.expectEqual(UnknownSequence.Tag.osc, S.last_tag);
     try testing.expect(!S.last_truncated);
@@ -6280,6 +6282,17 @@ test "set unknown_sequence callback" {
     // Aborted unknown OSCs and supported OSCs are not reported.
     const osc_aborted = "\x1B]7400;x\x18\x1B]2;title\x07";
     vt_write(t, osc_aborted, osc_aborted.len);
+    try testing.expectEqual(@as(usize, 4), S.count);
+
+    // An ESC preceding a different sequence leaves no pending effect.
+    const osc_followed_by_csi = "\x1B]7400;x\x1B[0m\x1B\\";
+    vt_write(t, osc_followed_by_csi, osc_followed_by_csi.len);
+    try testing.expectEqual(@as(usize, 4), S.count);
+
+    // Defend callers which authenticate the body against normalization
+    // of ignored C0 bytes, including those before the opcode is complete.
+    const osc_ignored_byte = "\x1B]74\x00" ++ "00;x\x07";
+    vt_write(t, osc_ignored_byte, osc_ignored_byte.len);
     try testing.expectEqual(@as(usize, 4), S.count);
 
     // Clearing the callback restores the null fast path immediately.

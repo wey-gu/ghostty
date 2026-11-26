@@ -152,6 +152,8 @@ pub const App = struct {
 
     core_app: *CoreApp,
     opts: Options,
+    unknown_osc_callback: ?@import("unknown_osc.zig").Callback = null,
+    unknown_osc_max_bytes: usize = 0,
 
     /// The keyboard layout keymap. This is lazily initialized on first
     /// use because creating it requires talking to the text input
@@ -1747,6 +1749,15 @@ pub const CAPI = struct {
         v.core_app.tick(v) catch |err| {
             log.err("error app tick err={}", .{err});
         };
+    }
+
+    export fn ghostty_app_set_unknown_osc_callback(
+        app: *App,
+        max_bytes: usize,
+        callback: ?@import("unknown_osc.zig").Callback,
+    ) void {
+        app.unknown_osc_callback = callback;
+        app.unknown_osc_max_bytes = max_bytes;
     }
 
     /// Return the userdata associated with the app.

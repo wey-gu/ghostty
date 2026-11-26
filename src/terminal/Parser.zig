@@ -224,6 +224,10 @@ param_acc_idx: u8,
 
 /// Parser for OSC sequences
 osc_parser: osc.Parser,
+/// Unknown OSC effects require an actual string terminator. The borrowed
+/// body stays valid until the byte immediately following ESC is consumed.
+pending_unknown_osc: ?osc.Command.Unknown = null,
+osc_skipped_byte: bool = false,
 
 pub fn init() Parser {
     var result: Parser = .{
@@ -251,6 +255,23 @@ pub fn deinit(self: *Parser) void {
     self.osc_parser.deinit();
 }
 
+/// Finish an OSC at the authoritative VT state boundary. Supported OSCs
+/// keep their existing tolerant parsing. Unknown effects may be used by a
+/// host to authenticate bytes and cannot describe a normalized frame.
+pub fn oscEnd(self: *Parser, c: u8) ?osc.Command {
+    const command = (self.osc_parser.end(c) orelse return null).*;
+    if (command != .unknown) return command;
+    if (self.osc_skipped_byte) return null;
+    return switch (c) {
+        0x07 => command,
+        0x1b => pending: {
+            self.pending_unknown_osc = command.unknown;
+            break :pending null;
+        },
+        else => null,
+    };
+}
+
 /// Next consumes the next character c and returns the actions to execute.
 /// Up to 3 actions may need to be executed -- in order -- representing
 /// the state exit, transition, and entry actions.
@@ -261,6 +282,11 @@ pub fn next(self: *Parser, c: u8) [3]?Action {
 
     const next_state = effect.state;
     const action = effect.action;
+    const pending = self.pending_unknown_osc;
+    self.pending_unknown_osc = null;
+    if (self.state == .osc_string and action == .ignore) {
+        self.osc_skipped_byte = true;
+    }
 
     // After generating the actions, we set our next state.
     defer self.state = next_state;
@@ -272,9 +298,11 @@ pub fn next(self: *Parser, c: u8) [3]?Action {
     // 3. entry action to new state
     return [3]?Action{
         // Exit depends on current state
-        if (self.state == next_state) null else switch (self.state) {
-            .osc_string => if (self.osc_parser.end(c)) |cmd|
-                Action{ .osc_dispatch = cmd.* }
+        if (pending != null and c == '\\')
+            Action{ .osc_dispatch = .{ .unknown = pending.? } }
+        else if (self.state == next_state) null else switch (self.state) {
+            .osc_string => if (self.oscEnd(c)) |cmd|
+                Action{ .osc_dispatch = cmd }
             else
                 null,
             .dcs_passthrough => Action{ .dcs_unhook = {} },
@@ -292,6 +320,7 @@ pub fn next(self: *Parser, c: u8) [3]?Action {
             },
             .osc_string => osc_string: {
                 self.osc_parser.reset();
+                self.osc_skipped_byte = false;
                 break :osc_string null;
             },
             .dcs_passthrough => dcs_hook: {
@@ -1125,4 +1154,29 @@ test "dcs: too many params" {
     try testing.expect(a[0] == null);
     try testing.expect(a[1] == null);
     try testing.expect(a[2] == null);
+}
+
+test "unknown OSC emits only intact frames from the scalar parser" {
+    var p: Parser = .init();
+    defer p.deinit();
+    p.osc_parser.unknown_max_bytes = 32;
+
+    const body = "\x1b]7577;test";
+    for (body) |byte| try testing.expect(p.next(byte)[0] == null);
+
+    try testing.expect(p.next(0x1b)[0] == null);
+    const complete = p.next('\\')[0].?.osc_dispatch.unknown;
+    try testing.expectEqualStrings("7577;test", complete.content);
+    try testing.expectEqual(osc.Terminator.st, complete.terminator);
+
+    for (body) |byte| _ = p.next(byte);
+    try testing.expect(p.next(0x1b)[0] == null);
+    _ = p.next('[');
+    _ = p.next('m');
+    _ = p.next(0x1b);
+    try testing.expect(p.next('\\')[0] == null);
+
+    for (body) |byte| _ = p.next(byte);
+    _ = p.next(0x01);
+    try testing.expect(p.next(0x07)[0] == null);
 }

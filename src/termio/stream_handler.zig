@@ -67,6 +67,7 @@ pub const StreamHandler = struct {
     /// advertise support.
     program_status: bool = false,
     program_status_ingress: ?program_status.Ingress = null,
+    unknown_osc_ingress: ?@import("../apprt/unknown_osc.zig").Ingress = null,
 
     //---------------------------------------------------------------
     // Internal state
@@ -392,12 +393,12 @@ pub const StreamHandler = struct {
             .apc_put_slice => self.apc.feedSlice(self.alloc, value.bytes),
             .kitty_clipboard => try self.kittyClipboard(value),
             .program_status => try self.programStatus(value),
+            .osc_unknown => if (self.unknown_osc_ingress) |ingress| ingress.dispatch(value),
 
             // Unimplemented
             .title_push,
             .title_pop,
             .kitty_dnd,
-            .osc_unknown,
             => {},
         }
     }
