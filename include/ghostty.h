@@ -1348,6 +1348,43 @@ GHOSTTY_API void ghostty_surface_deny_clipboard_request(ghostty_surface_t,
                                                            void*);
 GHOSTTY_API bool ghostty_surface_has_selection(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_read_selection(ghostty_surface_t, ghostty_text_s*);
+// Capture callbacks run synchronously under the parser lock. They must not
+// call back into the surface. The surface owner unregisters them before
+// releasing userdata. Callback buffers are borrowed for the duration of the
+// callback only.
+typedef struct {
+  void* userdata;
+  void (*output)(void*, uint64_t cursor, const uint8_t*, size_t);
+  void (*resize)(void*, uint64_t cursor, uint16_t columns, uint16_t rows,
+                 uint32_t cell_width, uint32_t cell_height);
+  // Discard replay across this cursor and request a fresh snapshot.
+  void (*invalidate)(void*, uint64_t cursor);
+} ghostty_surface_capture_callbacks_s;
+
+typedef struct {
+  bool (*write)(void*, const uint8_t*, size_t);
+  void* userdata;
+} ghostty_surface_capture_writer_s;
+
+GHOSTTY_API void ghostty_surface_set_capture(
+    ghostty_surface_t, const ghostty_surface_capture_callbacks_s* GHOSTTY_NULLABLE);
+// A stopped writer returns an I/O error and the cursor for bytes delivered
+// so far. The caller must validate a complete snapshot prefix before using
+// those bytes. Other failures leave the cursor at zero.
+GHOSTTY_API int ghostty_surface_capture_snapshot(
+    ghostty_surface_t, ghostty_surface_capture_writer_s, uint64_t* cursor);
+// Length of the validated READY prefix, or zero if the prefix is incomplete.
+GHOSTTY_API size_t ghostty_surface_capture_snapshot_prefix(const uint8_t*, size_t);
+
+// Terminal-only input, dispatched by the surface owner. Result: 0 applied,
+// 1 rejected, 2 unavailable. A stale or untracked tap is a successful no-op.
+GHOSTTY_API int ghostty_surface_remote_text(ghostty_surface_t, const uint8_t*, size_t);
+GHOSTTY_API int ghostty_surface_remote_key(
+    ghostty_surface_t, const uint8_t*, size_t, ghostty_input_mods_e);
+GHOSTTY_API int ghostty_surface_remote_paste(ghostty_surface_t, const uint8_t*, size_t);
+GHOSTTY_API int ghostty_surface_remote_tap(
+    ghostty_surface_t, uint16_t column, uint16_t row, uint16_t columns, uint16_t rows);
+
 GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
                                               ghostty_selection_s,
                                               ghostty_text_s*);
