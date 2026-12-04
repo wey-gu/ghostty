@@ -3475,6 +3475,104 @@ fn encodeKeyOpts(self: *const Surface) input.key_encode.Options {
     return opts;
 }
 
+/// Remote browser input has terminal authority only. These operations do
+/// not modify the local keyboard, link, mouse button or key-binding state.
+pub const RemoteInputError = error{ RemoteInputUnavailable, RemoteInputRejected } ||
+    std.mem.Allocator.Error || std.Io.Writer.Error;
+
+fn remoteInputAllowed(self: *const Surface) bool {
+    return !self.child_exited and !self.readonly and
+        !(self.config.vt_kam_allowed and self.io.terminal.modes.get(.disable_keyboard));
+}
+
+pub fn remoteText(self: *Surface, text: []const u8) RemoteInputError!void {
+    if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return error.RemoteInputRejected;
+    for (text) |byte| if (byte < 0x20 or byte == 0x7f) return error.RemoteInputRejected;
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (!self.remoteInputAllowed()) return error.RemoteInputUnavailable;
+    self.queueIo(try termio.Message.writeReq(self.alloc, text), .locked);
+}
+
+pub fn remoteKey(self: *Surface, name: []const u8, mods: input.Mods) RemoteInputError!void {
+    if (name.len == 0) return error.RemoteInputRejected;
+    var event: input.KeyEvent = .{ .mods = mods };
+    if (input.Key.fromW3C(name)) |key| {
+        event.key = key;
+    } else {
+        const length = std.unicode.utf8ByteSequenceLength(name[0]) catch return error.RemoteInputRejected;
+        if (length != name.len) return error.RemoteInputRejected;
+        const code = std.unicode.utf8Decode(name) catch return error.RemoteInputRejected;
+        if (code < 0x20 or code == 0x7f) return error.RemoteInputRejected;
+        event.utf8 = name;
+        event.unshifted_codepoint = if (code < 0x80) std.ascii.toLower(@intCast(code)) else code;
+        event.key = if (code < 0x80)
+            input.Key.fromASCII(@intCast(event.unshifted_codepoint)) orelse .unidentified
+        else
+            .unidentified;
+    }
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (!self.remoteInputAllowed()) return error.RemoteInputUnavailable;
+
+    var opts: input.key_encode.Options = .fromTerminal(&self.io.terminal);
+    // The web client has already translated the platform modifier into Alt.
+    opts.macos_option_as_alt = .true;
+    var data: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&data);
+    try input.key_encode.encode(&writer, event, opts);
+    event.action = .release;
+    try input.key_encode.encode(&writer, event, opts);
+    const bytes = writer.buffered();
+    if (bytes.len > 0) self.queueIo(try termio.Message.writeReq(self.alloc, bytes), .locked);
+}
+
+pub fn remotePaste(self: *Surface, text: []const u8) RemoteInputError!void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    const allowed = self.remoteInputAllowed();
+    self.renderer_state.mutex.unlock(global.io());
+    if (!allowed) return error.RemoteInputUnavailable;
+    if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return error.RemoteInputRejected;
+    self.completeClipboardPaste(text, false) catch |err| switch (err) {
+        error.UnsafePaste => return error.RemoteInputRejected,
+        else => return error.RemoteInputUnavailable,
+    };
+}
+
+pub fn remoteTap(self: *Surface, column: u16, row: u16, columns: u16, rows: u16) RemoteInputError!void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (!self.remoteInputAllowed()) return error.RemoteInputUnavailable;
+    if (!self.isMouseReporting()) return;
+
+    const grid = self.size.grid();
+    if (columns != grid.columns or rows != grid.rows or
+        columns != self.io.terminal.cols or rows != self.io.terminal.rows or
+        column >= columns or row >= rows) return;
+
+    var opts: input.mouse_encode.Options = .fromTerminal(&self.io.terminal, self.size);
+    var event: input.mouse_encode.Event = .{
+        .button = .left,
+        .pos = .{
+            .x = @as(f32, @floatFromInt(self.size.padding.left)) +
+                (@as(f32, @floatFromInt(column)) + 0.5) * @as(f32, @floatFromInt(self.size.cell.width)),
+            .y = @as(f32, @floatFromInt(self.size.padding.top)) +
+                (@as(f32, @floatFromInt(row)) + 0.5) * @as(f32, @floatFromInt(self.size.cell.height)),
+        },
+    };
+    var data: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&data);
+    opts.any_button_pressed = true;
+    try input.mouse_encode.encode(&writer, event, opts);
+    event.action = .release;
+    opts.any_button_pressed = false;
+    try input.mouse_encode.encode(&writer, event, opts);
+    const bytes = writer.buffered();
+    if (bytes.len > 0) self.queueIo(try termio.Message.writeReq(self.alloc, bytes), .locked);
+}
+
 /// Sends text as-is to the terminal without triggering any keyboard
 /// protocol. This will treat the input text as if it was pasted
 /// from the clipboard so the same logic will be applied. Namely,
@@ -5111,6 +5209,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             self.renderer_state.mutex.lockUncancelable(global.io());
             defer self.renderer_state.mutex.unlock(global.io());
             self.renderer_state.terminal.fullReset();
+            self.io.invalidateCaptureLocked();
         },
 
         .start_search => {
