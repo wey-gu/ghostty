@@ -1946,6 +1946,114 @@ pub const CAPI = struct {
         return readTextLocked(surface, core_sel, result);
     }
 
+    export fn ghostty_surface_set_capture(
+        surface: *Surface,
+        callbacks: ?*const @import("../termio/Termio.zig").CaptureCallbacks,
+    ) void {
+        surface.core_surface.io.setCapture(if (callbacks) |value| value.* else null);
+    }
+
+    /// Capture the same state used by the desktop renderer and associate it
+    /// with the last event delivered to this observer.
+    export fn ghostty_surface_capture_snapshot(
+        surface: *Surface,
+        writer: @import("../terminal/c/io.zig").Writer,
+        cursor: *u64,
+    ) @import("../terminal/c/result.zig").Result {
+        const io_c = @import("../terminal/c/io.zig");
+        const termio = &surface.core_surface.io;
+        termio.renderer_state.mutex.lockUncancelable(global.io());
+        defer termio.renderer_state.mutex.unlock(global.io());
+
+        cursor.* = 0;
+        if (writer.write == null or termio.capture_callbacks == null) return .invalid_value;
+        var continuation_buffer: [@import("../termio/Termio.zig").capture_continuation_limit]u8 = undefined;
+        var continuation_writer: std.Io.Writer = .fixed(&continuation_buffer);
+        if (!termio.terminal_stream.ground()) {
+            termio.terminal_stream.writeContinuation(&continuation_writer) catch return .invalid_value;
+        }
+        const continuation = continuation_writer.buffered();
+        var buffer: [io_c.WriterAdapter.recommended_buffer_len]u8 = undefined;
+        var adapter: io_c.WriterAdapter = .initBuffered(writer, &buffer);
+        const codec = terminal.snapshot;
+        codec.encode(termio.alloc, &adapter.interface, &termio.terminal, .{
+            .continuation = if (continuation.len == 0) .ground else .{ .bytes = continuation },
+        }) catch {
+            if (!adapter.callback_failed) return .invalid_value;
+            cursor.* = termio.capture_sequence;
+            return .io_error;
+        };
+        cursor.* = termio.capture_sequence;
+        adapter.interface.flush() catch return .io_error;
+        return .success;
+    }
+
+    export fn ghostty_surface_capture_snapshot_prefix(
+        bytes: [*]const u8,
+        len: usize,
+    ) usize {
+        var source: std.Io.Reader = .fixed(bytes[0..len]);
+        var decoder: terminal.snapshot.Decoder = .init(&source);
+        const alloc = global.alloc();
+        var decoded = decoder.ready(alloc, global.io(), .{
+            .max_continuation_bytes = @import("../termio/Termio.zig").capture_continuation_limit,
+        }) catch return 0;
+        defer decoded.deinit(alloc);
+        return source.seek;
+    }
+
+    const RemoteInputResult = enum(c_int) {
+        applied = 0,
+        rejected = 1,
+        unavailable = 2,
+
+        fn from(result: CoreSurface.RemoteInputError!void) RemoteInputResult {
+            result catch |err| return switch (err) {
+                error.RemoteInputRejected => .rejected,
+                else => .unavailable,
+            };
+            return .applied;
+        }
+    };
+
+    export fn ghostty_surface_remote_text(
+        surface: *Surface,
+        bytes: [*]const u8,
+        len: usize,
+    ) RemoteInputResult {
+        return .from(surface.core_surface.remoteText(bytes[0..len]));
+    }
+
+    export fn ghostty_surface_remote_key(
+        surface: *Surface,
+        name: [*]const u8,
+        len: usize,
+        mods: c_int,
+    ) RemoteInputResult {
+        return .from(surface.core_surface.remoteKey(name[0..len], @bitCast(@as(
+            input.Mods.Backing,
+            @truncate(@as(c_uint, @bitCast(mods))),
+        ))));
+    }
+
+    export fn ghostty_surface_remote_paste(
+        surface: *Surface,
+        bytes: [*]const u8,
+        len: usize,
+    ) RemoteInputResult {
+        return .from(surface.core_surface.remotePaste(bytes[0..len]));
+    }
+
+    export fn ghostty_surface_remote_tap(
+        surface: *Surface,
+        column: u16,
+        row: u16,
+        columns: u16,
+        rows: u16,
+    ) RemoteInputResult {
+        return .from(surface.core_surface.remoteTap(column, row, columns, rows));
+    }
+
     /// Read some arbitrary text from the surface.
     ///
     /// This is an expensive operation so it shouldn't be called too

@@ -65,6 +65,10 @@ mailbox: termio.Mailbox,
 /// from the child process and calls callbacks in the stream handler.
 terminal_stream: StreamHandler.Stream,
 
+/// Optional observer of output in the same critical section as the parser.
+capture_callbacks: ?CaptureCallbacks = null,
+capture_sequence: u64 = 1,
+
 /// Last time the cursor was reset. This is used to prevent message
 /// flooding with cursor resets.
 last_cursor_reset: ?std.Io.Timestamp = null,
@@ -72,6 +76,38 @@ last_cursor_reset: ?std.Io.Timestamp = null,
 /// State we have for thread enter. This may be null if we don't need
 /// to keep track of any state or if its already been freed.
 thread_enter_state: ?*ThreadEnterState = null,
+
+pub const CaptureCallbacks = extern struct {
+    userdata: ?*anyopaque,
+    output: *const fn (?*anyopaque, u64, [*]const u8, usize) callconv(.c) void,
+    resize: *const fn (?*anyopaque, u64, u16, u16, u32, u32) callconv(.c) void,
+    invalidate: *const fn (?*anyopaque, u64) callconv(.c) void,
+};
+
+pub const capture_continuation_limit = 4096;
+
+pub fn setCapture(self: *Termio, capture: ?CaptureCallbacks) void {
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+
+    if (self.terminal_stream.continuation) |*tracker| tracker.deinit();
+    self.terminal_stream.continuation = null;
+    if (capture != null) {
+        self.terminal_stream.continuation = .init(self.alloc, capture_continuation_limit);
+        self.terminal_stream.continuation.?.broken = !self.terminal_stream.ground();
+    }
+    self.capture_sequence = 1;
+    self.capture_callbacks = capture;
+}
+
+/// A desktop-side parser mutation cannot be recovered from the PTY journal.
+/// Hold the renderer-state mutex and call after applying the mutation.
+pub fn invalidateCaptureLocked(self: *Termio) void {
+    if (self.capture_callbacks) |capture| {
+        self.capture_sequence +%= 1;
+        capture.invalidate(capture.userdata, self.capture_sequence);
+    }
+}
 
 /// The state we need to keep around only until we enter the IO
 /// thread. Then we can throw it all away.
@@ -510,6 +546,7 @@ pub fn changeConfig(self: *Termio, td: *ThreadData, config: *DerivedConfig) !voi
     // Set the image limits
     self.terminal.setKittyGraphicsSizeLimit(self.alloc, config.image_storage_limit);
     self.terminal.setKittyGraphicsLoadingLimits(.allWithTempDir(global.tmpDirPath()));
+    self.invalidateCaptureLocked();
 
     // The config could have changed any of our colors so update mode 2031.
     // This is written directly rather than queued as a color_scheme_report
@@ -551,6 +588,18 @@ pub fn resize(
                 },
             },
         );
+
+        if (self.capture_callbacks) |capture| {
+            self.capture_sequence +%= 1;
+            capture.resize(
+                capture.userdata,
+                self.capture_sequence,
+                grid_size.columns,
+                grid_size.rows,
+                size.cell.width,
+                size.cell.height,
+            );
+        }
 
         // If we have size reporting enabled we need to send a report.
         if (self.terminal.modes.get(.in_band_size_reports)) {
@@ -597,7 +646,9 @@ fn sizeReportLocked(self: *Termio, td: *ThreadData, style: termio.Message.SizeRe
 pub fn resetSynchronizedOutput(self: *Termio) void {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
+    const was_synchronized = self.terminal.modes.get(.synchronized_output);
     self.terminal.modes.set(.synchronized_output, false);
+    if (was_synchronized) self.invalidateCaptureLocked();
     self.renderer_wakeup.notify() catch {};
 }
 
@@ -612,6 +663,7 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
         // knowledge of where the cursor is and causes rendering issues. So,
         // for alt screen, we do nothing.
         if (self.terminal.screens.active_key == .alternate) return;
+        defer self.invalidateCaptureLocked();
 
         // Clear our selection
         self.terminal.screens.active.clearSelection();
@@ -752,6 +804,13 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
         }
     } else {
         self.terminal_stream.nextSlice(buf);
+    }
+
+    if (self.capture_callbacks) |capture| {
+        if (buf.len != 0) {
+            self.capture_sequence +%= 1;
+            capture.output(capture.userdata, self.capture_sequence, buf.ptr, buf.len);
+        }
     }
 
     // If our stream handling caused messages to be sent to the mailbox
