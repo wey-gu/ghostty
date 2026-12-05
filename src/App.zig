@@ -138,10 +138,6 @@ pub fn deinit(self: *App) void {
     for (self.surfaces.items) |surface| surface.deinit();
     self.surfaces.deinit(self.alloc);
 
-    // Surface IO producers have stopped. No queued protocol payload can
-    // be delivered now, but each still owns its report allocation.
-    discardProgramStatusMailbox(&self.mailbox);
-
     // Clean up our font group cache
     // We should have zero items in the grid set at this point because
     // destroy only gets called when the app is shutting down and this
@@ -151,19 +147,16 @@ pub fn deinit(self: *App) void {
 
     // Free what's left in the mailbox. All surfaces are gone, so nothing
     // else can be pushed.
-    while (self.mailbox.pop(global.io())) |message| switch (message) {
-        .surface_message => |msg| msg.message.deinit(),
-    };
+    discardMailbox(&self.mailbox);
 
     // Clean up our render device. This must happen after all surfaces
     // are gone since their renderers borrow it.
     if (self.device) |dev| dev.deinit(self.alloc);
 }
 
-fn discardProgramStatusMailbox(queue: *Mailbox.Queue) void {
+fn discardMailbox(queue: *Mailbox.Queue) void {
     while (queue.pop(global.io())) |message| switch (message) {
-        .surface_message => |msg| msg.message.discardProgramStatus(),
-        else => {},
+        .surface_message => |msg| msg.message.deinit(),
     };
 }
 
@@ -575,7 +568,7 @@ test "program status shutdown releases undelivered mailbox reports" {
             },
         }, .instant);
     }
-    discardProgramStatusMailbox(&queue);
+    discardMailbox(&queue);
     try testing.expect(queue.pop(global.io()) == null);
 }
 
